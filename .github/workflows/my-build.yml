@@ -67,24 +67,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "gclient sync 失败" }
 
       # ---------- 4. 让构建使用镜像里已装的 Windows SDK ----------
-      # Chromium 的 build/toolchain/win/setup_toolchain.py 和 build/vs_toolchain.py
-      # 里 SDK_VERSION 是硬编码常量（当前上游为 10.0.28000.0），没有环境变量可覆盖。
-      # DEPOT_TOOLS_WIN_TOOLCHAIN=0 时它执行：
-      #     vcvarsall.bat amd64 10.0.28000.0
-      # 再逐个 os.path.exists() 校验 INCLUDE/LIB 里的路径，
-      # 所以这里把它改成机器上真实存在的 10.0.26100.0。
+      # Chromium 上游假定机器上装的是 SDK 28000，有两处硬编码：
       #
-      # 注意：clang-cl 工具链同样会执行这段环境设置（链接需要 VS + SDK），
-      # 所以这一步对 is_clang = true 依然必需。
+      #   A) build/toolchain/win/setup_toolchain.py 与 build/vs_toolchain.py
+      #      SDK_VERSION = '10.0.28000.0'
+      #      → vcvarsall.bat amd64 10.0.28000.0，路径不存在就抛异常
       #
-      # 必须放在 gclient sync 之后 —— 这两个文件在 angle/build/ 下，
-      # 由 gclient 管理，重新 sync 会被还原。
+      #   B) build/config/win/BUILD.gn 的 config("winver")
+      #      "NTDDI_VERSION=NTDDI_WIN11_BR"
+      #      → NTDDI_WIN11_BR 只在 SDK 28000 的 sdkddkver.h 里存在。
+      #        用 26100 时它是未定义标识符，在 #if 里被当成 0，
+      #        minwinbase.h 里 "#if (NTDDI_VERSION >= NTDDI_LONGHORN)" 为假，
+      #        FILE_INFO_BY_HANDLE_CLASS 整个枚举不会被定义，
+      #        编译时报 unknown type name 'FILE_INFO_BY_HANDLE_CLASS'。
+      #
+      # 两处都必须改，缺一不可。补丁放在 gclient sync 之后（文件由 gclient 管理）。
       - name: Point build at installed Windows SDK
         shell: pwsh
         run: |
           $angle      = Join-Path $env:GITHUB_WORKSPACE "angle"
           $sdkInclude = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
 
+          # 选一个机器上真实存在的 SDK，优先 26100
           $installed = Get-ChildItem $sdkInclude -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
             Sort-Object { [version]$_.Name } -Descending |
@@ -93,7 +97,6 @@ jobs:
           if (-not $installed) { throw "在 $sdkInclude 下没有找到任何 Windows SDK" }
           Write-Host "已安装的 SDK: $($installed -join ', ')"
 
-          # 优先用 26100；万一镜像变了就取最高版本
           $pick = if ($installed -contains "10.0.26100.0") {
             "10.0.26100.0"
           } else {
@@ -101,6 +104,7 @@ jobs:
           }
           Write-Host "构建将使用 SDK: $pick"
 
+          # ---------- 补丁 A：SDK_VERSION ----------
           $pattern = 'SDK_VERSION(\s*=\s*)[''"]10\.\d+\.\d+\.\d+[''"]'
 
           foreach ($rel in @(
@@ -111,15 +115,48 @@ jobs:
             if (-not (Test-Path $full)) { throw "找不到 $rel" }
 
             $text = Get-Content $full -Raw
-            $new  = $text -replace $pattern, ('SDK_VERSION$1' + "'" + $pick + "'")
 
+            if ($text -match "SDK_VERSION\s*=\s*'$pick'") {
+              Write-Host "  $rel 已经是 $pick，跳过"
+              continue
+            }
+
+            $new = $text -replace $pattern, ('SDK_VERSION$1' + "'" + $pick + "'")
             if ($new -eq $text) { throw "在 $rel 中未找到可替换的 SDK_VERSION" }
 
             Set-Content -Path $full -Value $new -Encoding utf8 -NoNewline
             Write-Host "  $rel -> SDK_VERSION = '$pick'"
           }
 
-          # 复核：确认替换真的生效了
+          # ---------- 补丁 B：NTDDI_VERSION ----------
+          $winGn = Join-Path $angle "build\config\win\BUILD.gn"
+          if (-not (Test-Path $winGn)) { throw "找不到 build\config\win\BUILD.gn" }
+
+          # 如果 SDK 本身就定义了 NTDDI_WIN11_BR，说明版本够新，不用动
+          $sdkddkver = Join-Path $sdkInclude "$pick\shared\sdkddkver.h"
+          $hasBR = (Test-Path $sdkddkver) -and
+                   (Select-String -Path $sdkddkver -Pattern 'NTDDI_WIN11_BR' -Quiet)
+
+          $text = Get-Content $winGn -Raw
+
+          if ($hasBR) {
+            Write-Host "  SDK $pick 已定义 NTDDI_WIN11_BR，NTDDI_VERSION 无需修改"
+          }
+          else {
+            # 0x0A00000C = NTDDI_WIN10_NI，26100 一定支持
+            # NTDDI_WIN11_BR 给一个更高的值，让上游的
+            #   #if (NTDDI_VERSION >= NTDDI_WIN11_BR)
+            # 判定为假，不会去用 28000 才有的 API
+            $new = $text -replace '"NTDDI_VERSION\s*=\s*NTDDI_WIN[0-9A-Z_]*"',
+                                  '"NTDDI_VERSION=0x0A00000C", "NTDDI_WIN11_BR=0x0A00000F"'
+
+            if ($new -eq $text) { throw "未在 BUILD.gn 中找到 NTDDI_VERSION 定义" }
+
+            Set-Content -Path $winGn -Value $new -Encoding utf8 -NoNewline
+            Write-Host "  build\config\win\BUILD.gn -> NTDDI_VERSION=0x0A00000C, NTDDI_WIN11_BR=0x0A00000F"
+          }
+
+          # ---------- 复核 ----------
           foreach ($rel in @(
             "build\toolchain\win\setup_toolchain.py",
             "build\vs_toolchain.py"
@@ -129,8 +166,11 @@ jobs:
             if (-not $hit) { throw "复核失败：$rel 中的 SDK_VERSION 不是 $pick" }
           }
 
-          # 记录改动，随源码包一起带走，便于复现
-          "SDK_VERSION patched to $pick (Chromium upstream expects 10.0.28000.0)" |
+          $hit = Select-String -Path $winGn -Pattern 'NTDDI_VERSION\s*=\s*0x0A00000C'
+          if (-not $hit -and -not $hasBR) { throw "复核失败：BUILD.gn 中的 NTDDI_VERSION 未修改" }
+
+          # 记录改动，随源码包一起带走
+          "SDK_VERSION -> $pick; NTDDI_VERSION -> 0x0A00000C (NTDDI_WIN10_NI)" |
             Out-File -FilePath (Join-Path $angle "SDK_PATCH.txt") -Encoding ascii
 
       # ---------- 5. 记录版本号 ----------
@@ -209,15 +249,11 @@ jobs:
           compression-level: 0
 
       # ---------- 8. 配置 ----------
-      # 注意：不要写 is_clang = false。
-      # ANGLE/Chromium 在 Windows 上默认用自带的 clang-cl 作为编译器前端，
-      # 链接仍使用 VS 2022 的 link.exe，头文件/库来自 VS 2022 + Windows SDK 10.0.26100.0。
-      # 强制 is_clang = false 会让 third_party/libc++ 撞上 MSVC 不兼容问题：
-      #   fatal error C1189: #error "Your compiler doesn't seem to define __BYTE_ORDER__..."
-      # 这是 ANGLE 官方文档中标记为 NOT RECOMMENDED 的路径。
-      #
-      # 另外：angle_enable_d3d9 这个 GN 参数已不存在，写了只会产生
-      # "Build argument has no effect" 警告，已删除。
+      # 不要写 is_clang = false：ANGLE 在 Windows 上默认用自带的 clang-cl，
+      # 强制 MSVC 会让 third_party/libc++ 报
+      #   #error "Your compiler doesn't seem to define __BYTE_ORDER__"
+      # clang-cl 仍然使用 VS 2022 的 link.exe 和 MSVC 头文件/库，
+      # 所以这依然是 VS 2022 + Windows SDK 10.0.26100.0 的构建。
       - name: Configure
         working-directory: angle
         shell: pwsh
@@ -229,7 +265,6 @@ jobs:
           is_component_build = false
           target_cpu = "x64"
 
-          # 默认 clang-cl + VS 2022 链接器 + Windows SDK 10.0.26100.0
           is_clang = true
 
           angle_build_tests = false
