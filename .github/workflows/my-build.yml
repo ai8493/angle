@@ -31,8 +31,6 @@ jobs:
           fetch-depth: 1
 
       # ---------- 2. 安装 depot_tools ----------
-      # 关键改动：克隆到 workspace 根目录，与 angle/ 平级。
-      # 这样第 5 步打包时不需要 robocopy 暂存，省一半磁盘和时间。
       - name: Install depot_tools
         shell: pwsh
         run: |
@@ -89,8 +87,7 @@ jobs:
             Out-File -FilePath DEPOT_TOOLS_COMMIT.txt -Encoding ascii
 
       # ---------- 5. 准备 7-Zip ----------
-      # 不用系统自带 tar.exe：bsdtar 3.8.9 在深层目录树上会以
-      # 0xC0000005 直接崩溃，且不输出任何错误信息。
+      # 不用系统自带 tar.exe：bsdtar 3.8.9 在深层目录树上会以 0xC0000005 崩溃。
       - name: Locate or install 7-Zip
         shell: pwsh
         run: |
@@ -108,52 +105,42 @@ jobs:
             if ($c) { $sevenZip = $c.Source }
           }
 
-          # 镜像里没有就装一个（choco 是 runner 自带的）
           if (-not $sevenZip) {
             choco install 7zip.install -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw "7-Zip 安装失败" }
             $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
           }
 
-          if (-not (Test-Path $sevenZip)) {
-            throw "找不到 7z.exe"
-          }
+          if (-not (Test-Path $sevenZip)) { throw "找不到 7z.exe" }
 
           & $sevenZip | Select-Object -First 2 | ForEach-Object { Write-Host $_ }
+
           "SEVENZIP=$sevenZip" |
             Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # ---------- 6. 打包「源码 + 依赖 + depot_tools」 ----------
-      # 归档写到 RUNNER_TEMP（workspace 之外），避免把自己打进去。
-      # 7-Zip 原生支持长路径和 reparse point，且不会像 bsdtar 那样崩溃。
+      # 关键：这一步必须用 shell: cmd。
+      # PowerShell 里 "!" 是 -not 的别名，-xr!.git 会被拆坏，
+      # 7z 会收到 -xr! 并报 "Too short switch: r!"（退出码 7）。
+      # cmd 中 "!" 是普通字符，参数原样传递。
       - name: Package source, dependencies and depot_tools
+        shell: cmd
+        run: '"%SEVENZIP%" a -t7z -mx=1 -mmt=4 -y -xr!.git -xr!__pycache__ -xr!*.pyc "%RUNNER_TEMP%\angle-src-deps.7z" .'
+
+      # ---------- 7. 校验归档 ----------
+      - name: Verify archive
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "angle-src-deps.7z"
 
-          if (Test-Path $archive) { Remove-Item $archive -Force }
-
-          Push-Location $env:GITHUB_WORKSPACE
-          try {
-            # 以 workspace 根目录为归档根，得到干净的 angle/ + depot_tools/ 布局
-            & $env:SEVENZIP a -t7z -mx=1 -mmt=4 -y `
-              -xr!.git `
-              -xr!__pycache__ `
-              -xr!*.pyc `
-              $archive .
-            $code = $LASTEXITCODE
-          }
-          finally {
-            Pop-Location
-          }
-
-          if ($code -ne 0) { throw "7z 打包失败 (exit $code)" }
           if (-not (Test-Path $archive)) { throw "归档未生成: $archive" }
 
           $size = (Get-Item $archive).Length / 1MB
           Write-Host ("angle-src-deps.7z 大小: {0:N1} MB" -f $size)
 
-          if ($size -lt 100) { throw "归档异常小 ($([math]::Round($size,1)) MB)，请检查" }
+          if ($size -lt 100) {
+            throw "归档异常小 ($([math]::Round($size, 1)) MB)，打包可能不完整"
+          }
 
       - name: Upload source and dependencies
         uses: actions/upload-artifact@v4
@@ -161,10 +148,9 @@ jobs:
           name: angle-src-deps
           path: ${{ runner.temp }}/angle-src-deps.7z
           retention-days: 30
-          # .7z 已经压缩过，避免二次压缩拖慢上传
           compression-level: 0
 
-      # ---------- 7. 配置 ----------
+      # ---------- 8. 配置 ----------
       - name: Configure
         working-directory: angle
         shell: pwsh
@@ -193,7 +179,7 @@ jobs:
           gn gen out/Release
           if ($LASTEXITCODE -ne 0) { throw "gn gen 失败" }
 
-      # ---------- 8. 编译 ----------
+      # ---------- 9. 编译 ----------
       - name: Build
         working-directory: angle
         shell: pwsh
@@ -201,7 +187,7 @@ jobs:
           ninja -C out/Release
           if ($LASTEXITCODE -ne 0) { throw "ANGLE 编译失败" }
 
-      # ---------- 9. 整理安装目录 ----------
+      # ---------- 10. 整理安装目录 ----------
       - name: Stage install tree
         working-directory: angle
         shell: pwsh
@@ -251,7 +237,8 @@ jobs:
 
           Copy-Item out/Release/args.gn -Destination install/ARGS_GN.txt
 
-      # ---------- 10. 打包编译产物 ----------
+      # ---------- 11. 打包编译产物 ----------
+      # 这一步没有 "!" 参数，用 PowerShell 即可
       - name: Package binaries
         working-directory: angle
         shell: pwsh
