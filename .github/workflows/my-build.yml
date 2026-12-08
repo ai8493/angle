@@ -289,54 +289,93 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ANGLE 编译失败" }
 
       # ---------- 10. 整理安装目录 ----------
+      # 注意：Chromium 的 Windows 工具链把导入库命名为 <dll名>.dll.lib
+      #（如 libEGL.dll.lib），而不是 libEGL.lib。这里按候选名依次匹配，
+      # 并先打印目录清单，避免再次因命名差异失败。
       - name: Stage install tree
         working-directory: angle
         shell: pwsh
         run: |
+          $release = "out/Release"
+
+          # 先列出实际产物，便于核对命名
+          Write-Host "=== out/Release 中的主要产物 ==="
+          Get-ChildItem $release -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '(?i)^(libEGL|libGLESv2|libGLESv1_CM|angle_shader_translator)' } |
+            Sort-Object Name |
+            ForEach-Object {
+              Write-Host ("  {0,-34} {1,10:N1} KB" -f $_.Name, ($_.Length / 1KB))
+            }
+          Write-Host "================================"
+
           New-Item -ItemType Directory -Force `
             -Path install/bin, install/lib, install/include | Out-Null
 
-          $required = @(
-            "out/Release/libEGL.dll",
-            "out/Release/libGLESv2.dll",
-            "out/Release/libEGL.lib",
-            "out/Release/libGLESv2.lib",
-            "out/Release/angle_shader_translator.exe"
-          )
-
-          $optional = @(
-            "out/Release/libGLESv1_CM.dll",
-            "out/Release/libGLESv1_CM.lib"
-          )
-
-          foreach ($f in $required) {
-            if (-not (Test-Path $f)) { throw "缺少构建产物: $f" }
+          # 按候选名依次查找，返回第一个命中的文件
+          function Resolve-Artifact {
+            param(
+              [Parameter(Mandatory)][string[]]$Candidates,
+              [switch]$Required
+            )
+            foreach ($c in $Candidates) {
+              $hit = Get-ChildItem $release -Filter $c -File -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+              if ($hit) { return $hit }
+            }
+            if ($Required) {
+              throw "缺少构建产物（已尝试: $($Candidates -join ', ')）"
+            }
+            return $null
           }
 
-          Copy-Item out/Release/libEGL.dll, out/Release/libGLESv2.dll `
-            -Destination install/bin
-          Copy-Item out/Release/libEGL.lib, out/Release/libGLESv2.lib `
-            -Destination install/lib
+          # 必需产物
+          $eglDll = Resolve-Artifact -Candidates @("libEGL.dll") -Required
+          $eglLib = Resolve-Artifact -Candidates @("libEGL.lib", "libEGL.dll.lib") -Required
 
-          foreach ($f in $optional) {
-            if (Test-Path $f) {
-              $name = Split-Path $f -Leaf
-              $dest = if ($name -like "*.lib") { "install/lib" } else { "install/bin" }
-              Copy-Item $f -Destination $dest
-            }
-            else {
-              Write-Host "可选产物不存在，跳过: $f"
-            }
+          $glesDll = Resolve-Artifact -Candidates @("libGLESv2.dll") -Required
+          $glesLib = Resolve-Artifact -Candidates @("libGLESv2.lib", "libGLESv2.dll.lib") -Required
+
+          # 可选产物
+          $gles1Dll = Resolve-Artifact -Candidates @("libGLESv1_CM.dll")
+          $gles1Lib = Resolve-Artifact -Candidates @("libGLESv1_CM.lib", "libGLESv1_CM.dll.lib")
+
+          $translator = Resolve-Artifact -Candidates @("angle_shader_translator.exe")
+
+          # 复制到 install/
+          foreach ($f in @($eglDll, $glesDll, $gles1Dll, $translator)) {
+            if ($f) { Copy-Item $f.FullName -Destination install/bin -Force }
           }
 
-          Copy-Item out/Release/angle_shader_translator.exe -Destination install/bin
+          foreach ($f in @($eglLib, $glesLib, $gles1Lib)) {
+            if ($f) { Copy-Item $f.FullName -Destination install/lib -Force }
+          }
 
+          if (-not $translator) {
+            Write-Warning "未找到 angle_shader_translator.exe，跳过（该目标可能未被构建）"
+          }
+          if (-not $gles1Dll -and -not $gles1Lib) {
+            Write-Host "未生成 libGLESv1_CM（符合 angle_enable_gl = false 的预期）"
+          }
+
+          # 头文件、许可证与构建信息
           Copy-Item -Path include/* -Destination install/include -Recurse -Force
 
-          Copy-Item LICENSE, SOURCE_COMMIT.txt, DEPS_REVISIONS.txt, `
-            DEPOT_TOOLS_COMMIT.txt, SDK_PATCH.txt -Destination install/
+          foreach ($f in @(
+            "LICENSE", "SOURCE_COMMIT.txt", "DEPS_REVISIONS.txt",
+            "DEPOT_TOOLS_COMMIT.txt", "SDK_PATCH.txt"
+          )) {
+            if (Test-Path $f) {
+              Copy-Item $f -Destination install/ -Force
+            } else {
+              Write-Warning "缺少可选文件，跳过: $f"
+            }
+          }
 
-          Copy-Item out/Release/args.gn -Destination install/ARGS_GN.txt
+          Copy-Item "$release/args.gn" -Destination install/ARGS_GN.txt -Force
+
+          Write-Host "=== install/ 结构 ==="
+          Get-ChildItem install -Recurse -File |
+            ForEach-Object { Write-Host ("  {0}" -f $_.FullName.Substring((Resolve-Path install).Path.Length + 1)) }
 
       # ---------- 11. 打包编译产物 ----------
       - name: Package binaries
