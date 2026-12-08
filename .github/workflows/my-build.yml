@@ -3,10 +3,6 @@ name: Build ANGLE (VS 2022)
 on:
   workflow_dispatch:
 
-# 非 Googler 在 Windows 上构建 ANGLE 必须设置：
-#   DEPOT_TOOLS_WIN_TOOLCHAIN=0 —— 使用本机 VS 2022，不去下载 Google 内部工具链
-# 注意：DEPOT_TOOLS_UPDATE 不能在这里设成 0，否则会跳过 depot_tools
-#       首次运行时 python / gn / ninja 的引导下载。
 env:
   DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
 
@@ -40,7 +36,7 @@ jobs:
             https://chromium.googlesource.com/chromium/tools/depot_tools.git `
             $depotTools
 
-          # GITHUB_PATH 只对【后续 step】生效，当前 step 需要同时改本进程 PATH
+          # GITHUB_PATH 只对【后续 step】生效，当前 step 要同时改本进程 PATH
           $env:PATH = "$depotTools;$env:PATH"
           $depotTools |
             Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -68,10 +64,73 @@ jobs:
           python scripts/bootstrap.py
 
           gclient sync --no-history
-
           if ($LASTEXITCODE -ne 0) { throw "gclient sync 失败" }
 
-      # ---------- 4. 记录版本号 ----------
+      # ---------- 4. 让构建使用镜像里已装的 Windows SDK ----------
+      # Chromium 的 build/toolchain/win/setup_toolchain.py 和 build/vs_toolchain.py
+      # 里 SDK_VERSION 是硬编码常量（当前上游为 10.0.28000.0），没有环境变量可覆盖。
+      # DEPOT_TOOLS_WIN_TOOLCHAIN=0 时它执行：
+      #     vcvarsall.bat amd64 10.0.28000.0
+      # 再逐个 os.path.exists() 校验 INCLUDE/LIB 里的路径，
+      # 所以这里把它改成机器上真实存在的 10.0.26100.0。
+      #
+      # 必须放在 gclient sync 之后 —— 这两个文件在 angle/build/ 下，
+      # 由 gclient 管理，重新 sync 会被还原。
+      - name: Point build at installed Windows SDK
+        shell: pwsh
+        run: |
+          $angle      = Join-Path $env:GITHUB_WORKSPACE "angle"
+          $sdkInclude = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+
+          $installed = Get-ChildItem $sdkInclude -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -ExpandProperty Name
+
+          if (-not $installed) { throw "在 $sdkInclude 下没有找到任何 Windows SDK" }
+          Write-Host "已安装的 SDK: $($installed -join ', ')"
+
+          # 优先用 26100；万一镜像变了就取最高版本
+          $pick = if ($installed -contains "10.0.26100.0") {
+            "10.0.26100.0"
+          } else {
+            $installed[0]
+          }
+          Write-Host "构建将使用 SDK: $pick"
+
+          $pattern = 'SDK_VERSION(\s*=\s*)[''"]10\.\d+\.\d+\.\d+[''"]'
+
+          foreach ($rel in @(
+            "build\toolchain\win\setup_toolchain.py",
+            "build\vs_toolchain.py"
+          )) {
+            $full = Join-Path $angle $rel
+            if (-not (Test-Path $full)) { throw "找不到 $rel" }
+
+            $text = Get-Content $full -Raw
+            $new  = $text -replace $pattern, ('SDK_VERSION$1' + "'" + $pick + "'")
+
+            if ($new -eq $text) { throw "在 $rel 中未找到可替换的 SDK_VERSION" }
+
+            Set-Content -Path $full -Value $new -Encoding utf8 -NoNewline
+            Write-Host "  $rel -> SDK_VERSION = '$pick'"
+          }
+
+          # 复核：确认替换真的生效了
+          foreach ($rel in @(
+            "build\toolchain\win\setup_toolchain.py",
+            "build\vs_toolchain.py"
+          )) {
+            $hit = Select-String -Path (Join-Path $angle $rel) `
+                     -Pattern "SDK_VERSION\s*=\s*'$pick'" -SimpleMatch:$false
+            if (-not $hit) { throw "复核失败：$rel 中的 SDK_VERSION 不是 $pick" }
+          }
+
+          # 记录改动，随源码包一起带走，便于复现
+          "SDK_VERSION patched to $pick (Chromium upstream expects 10.0.28000.0)" |
+            Out-File -FilePath (Join-Path $angle "SDK_PATCH.txt") -Encoding ascii
+
+      # ---------- 5. 记录版本号 ----------
       - name: Record revisions
         working-directory: angle
         shell: pwsh
@@ -86,8 +145,8 @@ jobs:
           git -C "$env:GITHUB_WORKSPACE/depot_tools" rev-parse HEAD |
             Out-File -FilePath DEPOT_TOOLS_COMMIT.txt -Encoding ascii
 
-      # ---------- 5. 准备 7-Zip ----------
-      # 不用系统自带 tar.exe：bsdtar 3.8.9 在深层目录树上会以 0xC0000005 崩溃。
+      # ---------- 6. 准备 7-Zip ----------
+      # 不用系统自带 tar.exe：bsdtar 3.8.9 在深层目录树上会以 0xC0000005 崩溃
       - name: Locate or install 7-Zip
         shell: pwsh
         run: |
@@ -118,21 +177,17 @@ jobs:
           "SEVENZIP=$sevenZip" |
             Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      # ---------- 6. 打包「源码 + 依赖 + depot_tools」 ----------
-      # 关键：这一步必须用 shell: cmd。
-      # PowerShell 里 "!" 是 -not 的别名，-xr!.git 会被拆坏，
-      # 7z 会收到 -xr! 并报 "Too short switch: r!"（退出码 7）。
-      # cmd 中 "!" 是普通字符，参数原样传递。
+      # ---------- 7. 打包「源码 + 依赖 + depot_tools」 ----------
+      # 必须用 shell: cmd：PowerShell 里 "!" 是 -not 运算符，
+      # -xr!.git 会被拆成 -xr!，7z 报 "Too short switch: r!"（exit 7）
       - name: Package source, dependencies and depot_tools
         shell: cmd
         run: '"%SEVENZIP%" a -t7z -mx=1 -mmt=4 -y -xr!.git -xr!__pycache__ -xr!*.pyc "%RUNNER_TEMP%\angle-src-deps.7z" .'
 
-      # ---------- 7. 校验归档 ----------
       - name: Verify archive
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "angle-src-deps.7z"
-
           if (-not (Test-Path $archive)) { throw "归档未生成: $archive" }
 
           $size = (Get-Item $archive).Length / 1MB
@@ -162,7 +217,8 @@ jobs:
           is_component_build = false
           target_cpu = "x64"
 
-          # 使用 VS 2022 的 MSVC 工具链；想用默认 Clang 就删掉这一行
+          # 使用 VS 2022 的 MSVC 工具链。
+          # 若编译报 MSVC 特有错误，删掉这一行改用默认 Clang。
           is_clang = false
 
           angle_build_tests = false
@@ -233,18 +289,16 @@ jobs:
           Copy-Item -Path include/* -Destination install/include -Recurse -Force
 
           Copy-Item LICENSE, SOURCE_COMMIT.txt, DEPS_REVISIONS.txt, `
-            DEPOT_TOOLS_COMMIT.txt -Destination install/
+            DEPOT_TOOLS_COMMIT.txt, SDK_PATCH.txt -Destination install/
 
           Copy-Item out/Release/args.gn -Destination install/ARGS_GN.txt
 
       # ---------- 11. 打包编译产物 ----------
-      # 这一步没有 "!" 参数，用 PowerShell 即可
       - name: Package binaries
         working-directory: angle
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "angle-vs2022-x64.7z"
-
           if (Test-Path $archive) { Remove-Item $archive -Force }
 
           & $env:SEVENZIP a -t7z -mx=5 -mmt=4 -y $archive .\install\*
