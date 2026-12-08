@@ -3,12 +3,13 @@ name: Build ANGLE (VS 2022)
 on:
   workflow_dispatch:
 
-# 非 Googler 构建 ANGLE 必须设置：
+# 非 Googler 在 Windows 上构建 ANGLE 必须设置：
 #   DEPOT_TOOLS_WIN_TOOLCHAIN=0 —— 使用本机 VS 2022，不去下载 Google 内部工具链
-#   DEPOT_TOOLS_UPDATE=0        —— 禁止 depot_tools 自更新（离线恢复时同样需要）
+# 注意：DEPOT_TOOLS_UPDATE 不能在这里设成 0，
+#       否则会跳过 depot_tools 首次运行时的 python / gn / ninja 引导下载。
+#       它在第 2 步引导完成后再通过 GITHUB_ENV 注入。
 env:
   DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
-  DEPOT_TOOLS_UPDATE: "0"
 
 jobs:
   build:
@@ -41,20 +42,34 @@ jobs:
             https://chromium.googlesource.com/chromium/tools/depot_tools.git `
             $depotTools
 
-          # 后续 step 可直接调用 gclient / gn / ninja
+          # 关键修复 1：GITHUB_PATH 只对【后续 step】生效。
+          # 当前 step 想调用 gclient，必须同时修改本进程的 $env:PATH。
+          $env:PATH = "$depotTools;$env:PATH"
+
+          # 供后续 step 使用
           $depotTools |
             Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-          # 预热：首次调用会下载 python3 / cipd 等引导程序，
-          # 这样它们会被一起打进源码包，离线恢复时不再联网
+          # 预热：首次调用会下载 python3 / cipd / gn / ninja 等引导程序，
+          # 这样它们会被一起打进源码包，离线恢复时不再联网。
+          # 此处【不要】设置 DEPOT_TOOLS_UPDATE=0，否则可能跳过引导。
           gclient help *> $null
-          $global:LASTEXITCODE = 0
+          if ($LASTEXITCODE -ne 0) {
+            throw "depot_tools 预热失败 (gclient help 返回 $LASTEXITCODE)"
+          }
+
+          gn --version
+          ninja --version
 
           foreach ($t in "gclient", "gn", "ninja", "python") {
             $c = Get-Command $t -ErrorAction SilentlyContinue
             if ($c) { Write-Host "$t -> $($c.Source)" }
             else    { Write-Host "$t -> NOT FOUND" }
           }
+
+          # 关键修复 2：引导完成后再禁止自更新，供后续 step 使用
+          "DEPOT_TOOLS_UPDATE=0" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # ---------- 3. 拉依赖 ----------
       - name: Bootstrap and sync dependencies
@@ -65,7 +80,8 @@ jobs:
             throw "找不到 scripts/bootstrap.py，请检查 ANGLE checkout"
           }
 
-          # 非 Googler 的标准做法：生成 .gclient
+          # 生成 .gclient（可能落在 angle/ 或其父目录，
+          # gclient 会向上查找，两种情况都能工作）
           python scripts/bootstrap.py
 
           # 下载 build / buildtools / third_party 等依赖并执行 hooks
@@ -75,6 +91,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "gclient sync 失败" }
 
       # ---------- 4. 记录版本号 ----------
+      # 必须在打包【之前】执行，这样版本文件才会进入源码包
       - name: Record revisions
         working-directory: angle
         shell: pwsh
@@ -82,28 +99,29 @@ jobs:
           git rev-parse HEAD |
             Out-File -FilePath SOURCE_COMMIT.txt -Encoding ascii
 
-          # 记录每个依赖仓库的版本，便于复现
+          # 记录每个依赖仓库的版本，便于复现。
+          # 某些依赖不是 git checkout 时 revinfo 会返回非 0，不当作失败。
           gclient revinfo -a 2>&1 |
             Out-File -FilePath DEPS_REVISIONS.txt -Encoding utf8
-
-          # 某些依赖不是 git checkout 时 revinfo 会返回非 0，不当作失败
           $global:LASTEXITCODE = 0
 
           git -C "$env:RUNNER_TEMP/depot_tools" rev-parse HEAD |
             Out-File -FilePath DEPOT_TOOLS_COMMIT.txt -Encoding ascii
 
       # ---------- 5. 打包「源码 + 依赖 + depot_tools」 ----------
-      # 归档根目录含两个顶层目录：angle/ 和 depot_tools/
-      # 归档文件写到 RUNNER_TEMP，避免把自身打进去
+      # 在 gn gen / 编译之前打包，out/ 和 install/ 此时还不存在，
+      # 下面的 exclude 只是防御性措施。
+      # 归档写到 RUNNER_TEMP，避免把归档自身打进去。
       - name: Package source, dependencies and depot_tools
         shell: pwsh
         run: |
           $archive = "$env:RUNNER_TEMP/angle-src-deps.tar.gz"
 
+          # 归档根目录含两个顶层目录：angle/ 和 depot_tools/
           tar -czf $archive `
             --exclude=.git `
             --exclude=__pycache__ `
-            --exclude=*.pyc `
+            --exclude="*.pyc" `
             --exclude=angle/out `
             --exclude=angle/install `
             -C $env:GITHUB_WORKSPACE . `
@@ -138,30 +156,35 @@ jobs:
           # 如果想用默认 Clang，删除下面这一行即可。
           is_clang = false
 
-          # 只构建运行库和 shader translator，不构建测试 / samples
+          # 只构建运行库和 shader translator，不构建测试
           angle_build_tests = false
-          angle_build_samples = false
 
-          # 只启用 D3D11 后端，减少编译时间和依赖
+          # 只启用 D3D11 后端，减少编译时间和依赖。
+          # 注意：Windows 上 angle_enable_gl / angle_enable_vulkan 默认都是 true，
+          # 显式关掉才能显著缩短编译时间。
           angle_enable_d3d11 = true
           angle_enable_d3d9 = false
           angle_enable_vulkan = false
           angle_enable_gl = false
+
+          # 不引入 WebGPU/Dawn 后端
+          angle_enable_wgpu = false
           '@
 
           Set-Content -Path out/Release/args.gn -Value $gnArgs -Encoding utf8
 
           gn gen out/Release
 
+          if ($LASTEXITCODE -ne 0) { throw "gn gen 失败" }
+
       # ---------- 7. 编译 ----------
-      # 默认目标为 all（不指定目标名，避免不同 ANGLE 版本目标名变化）。
-      # 只想编译运行库时可改为：
-      #   ninja -C out/Release -j 2 libEGL libGLESv2 angle_shader_translator
+      # 默认目标 all，不指定具体 target 名，避免不同 ANGLE 版本改名。
+      # 想加快编译可改成：ninja -C out/Release -j 4 angle angle_shader_translator
       - name: Build
         working-directory: angle
         shell: pwsh
         run: |
-          ninja -C out/Release -j 2
+          ninja -C out/Release
 
           if ($LASTEXITCODE -ne 0) { throw "ANGLE 编译失败" }
 
@@ -182,7 +205,7 @@ jobs:
             "out/Release/angle_shader_translator.exe"
           )
 
-          # 可选产物：部分 ANGLE 版本不产出 libGLESv1_CM
+          # 可选产物：部分 ANGLE 版本 / 配置不产出 libGLESv1_CM
           $optional = @(
             "out/Release/libGLESv1_CM.dll",
             "out/Release/libGLESv1_CM.lib"
