@@ -74,6 +74,9 @@ jobs:
       # 再逐个 os.path.exists() 校验 INCLUDE/LIB 里的路径，
       # 所以这里把它改成机器上真实存在的 10.0.26100.0。
       #
+      # 注意：clang-cl 工具链同样会执行这段环境设置（链接需要 VS + SDK），
+      # 所以这一步对 is_clang = true 依然必需。
+      #
       # 必须放在 gclient sync 之后 —— 这两个文件在 angle/build/ 下，
       # 由 gclient 管理，重新 sync 会被还原。
       - name: Point build at installed Windows SDK
@@ -122,7 +125,7 @@ jobs:
             "build\vs_toolchain.py"
           )) {
             $hit = Select-String -Path (Join-Path $angle $rel) `
-                     -Pattern "SDK_VERSION\s*=\s*'$pick'" -SimpleMatch:$false
+                     -Pattern "SDK_VERSION\s*=\s*'$pick'"
             if (-not $hit) { throw "复核失败：$rel 中的 SDK_VERSION 不是 $pick" }
           }
 
@@ -206,6 +209,15 @@ jobs:
           compression-level: 0
 
       # ---------- 8. 配置 ----------
+      # 注意：不要写 is_clang = false。
+      # ANGLE/Chromium 在 Windows 上默认用自带的 clang-cl 作为编译器前端，
+      # 链接仍使用 VS 2022 的 link.exe，头文件/库来自 VS 2022 + Windows SDK 10.0.26100.0。
+      # 强制 is_clang = false 会让 third_party/libc++ 撞上 MSVC 不兼容问题：
+      #   fatal error C1189: #error "Your compiler doesn't seem to define __BYTE_ORDER__..."
+      # 这是 ANGLE 官方文档中标记为 NOT RECOMMENDED 的路径。
+      #
+      # 另外：angle_enable_d3d9 这个 GN 参数已不存在，写了只会产生
+      # "Build argument has no effect" 警告，已删除。
       - name: Configure
         working-directory: angle
         shell: pwsh
@@ -217,14 +229,12 @@ jobs:
           is_component_build = false
           target_cpu = "x64"
 
-          # 使用 VS 2022 的 MSVC 工具链。
-          # 若编译报 MSVC 特有错误，删掉这一行改用默认 Clang。
-          is_clang = false
+          # 默认 clang-cl + VS 2022 链接器 + Windows SDK 10.0.26100.0
+          is_clang = true
 
           angle_build_tests = false
 
           angle_enable_d3d11 = true
-          angle_enable_d3d9 = false
           angle_enable_vulkan = false
           angle_enable_gl = false
           angle_enable_wgpu = false
