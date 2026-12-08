@@ -109,28 +109,53 @@ jobs:
             Out-File -FilePath DEPOT_TOOLS_COMMIT.txt -Encoding ascii
 
       # ---------- 5. 打包「源码 + 依赖 + depot_tools」 ----------
-      # 在 gn gen / 编译之前打包，out/ 和 install/ 此时还不存在，
-      # 下面的 exclude 只是防御性措施。
-      # 归档写到 RUNNER_TEMP，避免把归档自身打进去。
       - name: Package source, dependencies and depot_tools
         shell: pwsh
         run: |
-          $archive = "$env:RUNNER_TEMP/angle-src-deps.tar.gz"
+          $stage   = Join-Path $env:RUNNER_TEMP "stage"
+          $archive = Join-Path $env:RUNNER_TEMP "angle-src-deps.tar.gz"
 
-          # 归档根目录含两个顶层目录：angle/ 和 depot_tools/
-          tar -czf $archive `
-            --exclude=.git `
-            --exclude=__pycache__ `
-            --exclude="*.pyc" `
-            --exclude=angle/out `
-            --exclude=angle/install `
-            -C $env:GITHUB_WORKSPACE . `
-            -C $env:RUNNER_TEMP depot_tools
+          if (Test-Path $stage) {
+            Remove-Item $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          if ($LASTEXITCODE -ne 0) { throw "源码依赖打包失败" }
+          # robocopy 退出码 < 8 表示成功（0=无变化, 1=已复制, ...）
+          function Copy-Tree {
+            param([string]$Src, [string]$Dst)
+            robocopy $Src $Dst /E /R:1 /W:1 /MT:8 /XJ `
+              /XD .git out install __pycache__ `
+              /XF *.pyc `
+              /NFL /NDL /NJH /NJS /NP | Out-Null
+            $rc = $LASTEXITCODE
+            if ($rc -ge 8) { throw "robocopy 失败: $Src -> $Dst (exit $rc)" }
+            $global:LASTEXITCODE = 0
+          }
+
+          Copy-Tree "$env:GITHUB_WORKSPACE/angle" "$stage/angle"
+          Copy-Tree "$env:RUNNER_TEMP/depot_tools" "$stage/depot_tools"
+
+          # .gclient 可能生成在 workspace 根目录，单独补进去
+          $gclient = Join-Path $env:GITHUB_WORKSPACE ".gclient"
+          if (Test-Path $gclient) {
+            Copy-Item $gclient -Destination $stage -Force
+          }
+
+          Write-Host "tar -> $((Get-Command tar).Source)"
+          tar --version
+
+          $output = & tar -czf $archive -C $stage . 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+
+          if ($code -ne 0) { throw "源码依赖打包失败 (tar exit $code)" }
+          if (-not (Test-Path $archive)) { throw "归档文件未生成: $archive" }
 
           $size = (Get-Item $archive).Length / 1MB
           Write-Host ("angle-src-deps.tar.gz 大小: {0:N1} MB" -f $size)
+
+          # 归档完成后清理 stage，给后续编译腾出磁盘
+          Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Upload source and dependencies
         uses: actions/upload-artifact@v4
